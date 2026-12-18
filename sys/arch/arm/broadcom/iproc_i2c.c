@@ -33,8 +33,11 @@
  * Sources: register layout, init sequence, status codes and protocol
  * numbers from Broadcom's driver in Trusted Firmware-A,
  * drivers/brcm/i2c/i2c.c and include/drivers/brcm/i2c/i2c_regs.h
- * (BSD-3-Clause, commit 1b491eead580).  The FIFO layout for the
- * repeated-start read and the FIFO limits were measured on a BCM53018.
+ * (BSD-3-Clause, commit 1b491eead580).  FIFO size and the RX entry
+ * status as documented by Linux's i2c-bcm-iproc.c (consulted as
+ * documentation only).  The FIFO layout for the repeated-start read,
+ * the bit-bang line control and the recovery sequence were measured on
+ * a BCM53018.
  */
 
 #include <sys/cdefs.h>
@@ -52,11 +55,17 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define	SMB_CFG				0x00
 #define	 SMB_CFG_RST			__BIT(31)
 #define	 SMB_CFG_SMBEN			__BIT(30)
+#define	 SMB_CFG_BITBANGEN		__BIT(29)
 #define	SMB_TIMGCFG			0x04
 #define	 SMB_TIMGCFG_MODE400		__BIT(31)
 #define	SMB_MSTRFIFOCTL			0x0c
 #define	 SMB_MSTRRXFIFOFLSH		__BIT(31)
 #define	 SMB_MSTRTXFIFOFLSH		__BIT(30)
+#define	SMB_BITBANGCTL			0x14
+#define	 SMB_SMBCLKIN			__BIT(31)	/* SCL level */
+#define	 SMB_SMBCLKOUTEN		__BIT(30)	/* 0 = drive SCL low */
+#define	 SMB_SMBDATAIN			__BIT(29)	/* SDA level */
+#define	 SMB_SMBDATAOUTEN		__BIT(28)	/* 0 = drive SDA low */
 #define	SMB_MSTRCMD			0x30
 #define	 SMB_MSTRSTARTBUSYCMD		__BIT(31)
 #define	 SMB_MSTRSTS			__BITS(27, 25)
@@ -78,22 +87,26 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define	SMB_MSTRDATAWR			0x40
 #define	 SMB_MSTRWRSTS			__BIT(31)	/* last byte */
 #define	SMB_MSTRDATARD			0x44
+#define	 SMB_MSTRRDSTS			__BITS(31, 30)	/* 0 = FIFO empty */
 #define	 SMB_MSTRRDDATA			__BITS(7, 0)
 
 /*
- * FIFO entries usable in one transaction: a 64-byte read stalls the
- * controller until the timeout, 63 work (measured).  The TX FIFO is
- * taken to be the same (measured up to 58 entries).  It also holds the
- * address byte: one for a write, two for a repeated-start read.
+ * Both FIFOs hold 64 entries.  The TX FIFO is filled before the start
+ * and not refilled, so it bounds writes; it also holds the address
+ * byte: one for a write, two for a repeated-start read.  The RX FIFO is
+ * drained while the transfer runs (a full RX FIFO stalls the
+ * controller), so reads are bounded only by MSTRRDBYTECNT.
  */
-#define	IPROC_FIFO_USABLE		63
-#define	IPROC_MAX_WRITE			(IPROC_FIFO_USABLE - 1)
-#define	IPROC_MAX_CMD			(IPROC_FIFO_USABLE - 2)
-#define	IPROC_MAX_READ			IPROC_FIFO_USABLE
+#define	IPROC_FIFO_SIZE			64
+#define	IPROC_MAX_WRITE			(IPROC_FIFO_SIZE - 1)
+#define	IPROC_MAX_CMD			(IPROC_FIFO_SIZE - 2)
+#define	IPROC_MAX_READ			__SHIFTOUT_MASK(SMB_MSTRRDBYTECNT)
 
 #define	IPROC_RESET_US			100	/* reset pulse, TF-A */
 #define	IPROC_ENABLE_US			50	/* after SMBEN, TF-A minimum */
 #define	IPROC_TIMEOUT_POLLS		100000	/* of 1 us each, TF-A */
+#define	IPROC_BB_HALF_US		5	/* bus clear: 100 kHz */
+#define	IPROC_BB_PULSES			9	/* bus clear: one byte + ack */
 
 #define	IPROC_SPEED_STD			100000	/* Hz */
 #define	IPROC_SPEED_FAST		400000
@@ -162,6 +175,67 @@ iproci2c_init(struct iproci2c_softc *sc)
 	WR4(sc, SMB_EVTSTS, RD4(sc, SMB_EVTSTS));
 }
 
+/*
+ * Bus clear (I2C specification, "bus clear"): a device stopped in the
+ * middle of sending a byte holds SDA whenever its next bit is 0, and
+ * ignores start and stop while it sends.  Nine SCL pulses with SDA
+ * released take it through the rest of the byte and an acknowledge
+ * slot, where it reads "no acknowledge" and lets go.  Then a start and a
+ * stop while SCL is high leave the bus idle.  SDA reading high is no
+ * sign of being done: it may be a 1 bit of the same byte.
+ */
+static void
+iproci2c_bus_clear(struct iproci2c_softc *sc)
+{
+	const uint32_t release = SMB_SMBCLKOUTEN | SMB_SMBDATAOUTEN;
+	u_int n;
+
+	WR4(sc, SMB_BITBANGCTL, release);
+	WR4(sc, SMB_CFG, RD4(sc, SMB_CFG) | SMB_CFG_BITBANGEN);
+	delay(IPROC_BB_HALF_US);
+	for (n = 0; n < IPROC_BB_PULSES; n++) {
+		WR4(sc, SMB_BITBANGCTL, SMB_SMBDATAOUTEN);	/* SCL low */
+		delay(IPROC_BB_HALF_US);
+		WR4(sc, SMB_BITBANGCTL, release);
+		delay(IPROC_BB_HALF_US);
+	}
+	WR4(sc, SMB_BITBANGCTL, SMB_SMBCLKOUTEN);		/* start */
+	delay(IPROC_BB_HALF_US);
+	WR4(sc, SMB_BITBANGCTL, release);			/* stop */
+	delay(IPROC_BB_HALF_US);
+	WR4(sc, SMB_CFG, RD4(sc, SMB_CFG) & ~SMB_CFG_BITBANGEN);
+}
+
+/*
+ * Recover from a transfer that did not finish, or that left a device
+ * holding SDA.  Initialising alone does not do it while SDA is held:
+ * the hung command survives and resumes.  So first free the bus, then
+ * initialise, which also clears the command.
+ */
+static void
+iproci2c_recover(struct iproci2c_softc *sc)
+{
+	if ((RD4(sc, SMB_BITBANGCTL) & SMB_SMBDATAIN) == 0)
+		iproci2c_bus_clear(sc);
+	iproci2c_init(sc);
+}
+
+/* Move the bytes in the RX FIFO to buf[rx..len); return the new rx. */
+static size_t
+iproci2c_drain(struct iproci2c_softc *sc, uint8_t *buf, size_t rx,
+    size_t len)
+{
+	uint32_t v;
+
+	while (rx < len) {
+		v = RD4(sc, SMB_MSTRDATARD);
+		if (__SHIFTOUT(v, SMB_MSTRRDSTS) == 0)
+			break;
+		buf[rx++] = __SHIFTOUT(v, SMB_MSTRRDDATA);
+	}
+	return rx;
+}
+
 /* Wait until START_BUSY clears; return the last SMB_MSTRCMD value. */
 static int
 iproci2c_wait(struct iproci2c_softc *sc, uint32_t *cmdp)
@@ -188,7 +262,7 @@ iproci2c_exec(void *priv, i2c_op_t op, i2c_addr_t addr, const void *cmdbuf,
 	const uint8_t * const cmd = cmdbuf;
 	uint8_t * const data = buf;
 	uint32_t mstrcmd, v;
-	size_t i, n;
+	size_t i, n, rx, rlen;
 	int error;
 
 	if (addr > IPROC_ADDR_MAX || !I2C_OP_STOP_P(op))
@@ -196,7 +270,7 @@ iproci2c_exec(void *priv, i2c_op_t op, i2c_addr_t addr, const void *cmdbuf,
 
 	/* A transfer left running means the controller is stuck. */
 	if (iproci2c_wait(sc, &v) != 0) {
-		iproci2c_init(sc);
+		iproci2c_recover(sc);
 		if (iproci2c_wait(sc, &v) != 0)
 			return EBUSY;
 	}
@@ -252,10 +326,24 @@ iproci2c_exec(void *priv, i2c_op_t op, i2c_addr_t addr, const void *cmdbuf,
 
 	WR4(sc, SMB_MSTRCMD, mstrcmd | SMB_MSTRSTARTBUSYCMD);
 
-	if (iproci2c_wait(sc, &v) != 0) {
-		iproci2c_init(sc);
+	/*
+	 * Poll until START_BUSY clears, draining the RX FIFO meanwhile:
+	 * a full RX FIFO holds the transfer until there is room.
+	 */
+	rx = 0;
+	rlen = I2C_OP_WRITE_P(op) ? 0 : len;
+	for (n = 0; n < IPROC_TIMEOUT_POLLS; n++) {
+		rx = iproci2c_drain(sc, data, rx, rlen);
+		v = RD4(sc, SMB_MSTRCMD);
+		if ((v & SMB_MSTRSTARTBUSYCMD) == 0)
+			break;
+		delay(1);
+	}
+	if (v & SMB_MSTRSTARTBUSYCMD) {
+		iproci2c_recover(sc);
 		return ETIMEDOUT;
 	}
+	rx = iproci2c_drain(sc, data, rx, rlen);
 
 	switch (__SHIFTOUT(v, SMB_MSTRSTS)) {
 	case MSTR_STS_XACT_SUCCESS:
@@ -275,19 +363,21 @@ iproci2c_exec(void *priv, i2c_op_t op, i2c_addr_t addr, const void *cmdbuf,
 		break;
 	default:
 		/* 7 is not defined. */
-		iproci2c_init(sc);
+		iproci2c_recover(sc);
 		return EIO;
 	}
 	if (error != 0) {
-		iproci2c_flush(sc);
+		/* A NACK or timeout can leave a device holding SDA. */
+		if ((RD4(sc, SMB_BITBANGCTL) & SMB_SMBDATAIN) == 0)
+			iproci2c_recover(sc);
+		else
+			iproci2c_flush(sc);
 		return error;
 	}
 
-	/* The whole read is in the RX FIFO now. */
-	if (!I2C_OP_WRITE_P(op)) {
-		for (i = 0; i < len; i++)
-			data[i] = __SHIFTOUT(RD4(sc, SMB_MSTRDATARD),
-			    SMB_MSTRRDDATA);
+	if (rx != rlen) {
+		iproci2c_flush(sc);
+		return EIO;
 	}
 	return 0;
 }

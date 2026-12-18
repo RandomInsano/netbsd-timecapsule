@@ -142,8 +142,8 @@ the latest status anyway.
 | ID reads fail at attach | IDs reported as 0, manufacturer mismatch reported; attach continues |
 | No interrupt, or it can't be set up | ALERT# not used; limit states come only from the framework's own polling |
 
-A dead bus shows as every sensor invalid. The driver can't recover the
-bus: see `i2c-controller.md`.
+A dead bus shows as every sensor invalid until the controller driver
+recovers it: see `i2c-controller.md`.
 
 ## External interface
 
@@ -186,7 +186,7 @@ not triggered.
 |---|---|---|
 | 1 | Boot | attach line with product 0x25, manufacturer 0x5d; ALERT# set up |
 | 2 | Read each channel through the framework | 10 to 90 °C |
-| 3 | For each channel: framework reading, then the registers, then the framework again | the register value lies between the two readings, ±0.25 °C |
+| 3 | For each channel: framework reading, then the registers, then the framework again | the register value lies between the two readings, ±1 °C (the board may be warming up; external diodes read with some noise) |
 | 4 | Set channel 0's warning maximum to 20 °C | register 0x05 = 0x14 |
 | 5 | Wait 2 s | log: internal, high limit exceeded |
 | 6 | Restore | register 0x05 back to its attach value |
