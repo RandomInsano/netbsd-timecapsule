@@ -75,6 +75,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define	LIS_CTRL4	0x20	/* ODR, BDU, axis enables */
 #define	 LIS_CTRL4_ODR		__BITS(7, 4)
 #define	  LIS_CTRL4_ODR_400HZ	7
+#define	 LIS_CTRL4_BDU		0x08	/* axis bytes from one sample */
 #define	 LIS_CTRL4_ZEN		0x04
 #define	 LIS_CTRL4_YEN		0x02
 #define	 LIS_CTRL4_XEN		0x01
@@ -150,9 +151,10 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define	LIS_FF_THRS2	0x18	/* 24 LSB = 375 mg */
 #define	LIS_MOTION_THRS1	0x55	/* 85 LSB = 1.33 g */
 
-/* 400 Hz, Z/Y/X on ([AN] 9.3) */
+/* 400 Hz ([AN] 9.3), block data update, Z/Y/X on */
 #define	LIS_CTRL4_CFG							\
 	(__SHIFTIN(LIS_CTRL4_ODR_400HZ, LIS_CTRL4_ODR) |		\
+	 LIS_CTRL4_BDU |						\
 	 LIS_CTRL4_ZEN | LIS_CTRL4_YEN | LIS_CTRL4_XEN)
 /* 800 Hz anti-alias filter, +-2 g */
 #define	LIS_CTRL5_CFG							\

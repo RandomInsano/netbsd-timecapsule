@@ -36,7 +36,7 @@ Registers used:
 |---|---|---|
 | 0x0c | OUT_T | temperature: two's complement, 1 °C per step, 0 = 25 °C |
 | 0x18 | STAT | bit 3 INT_SM1, bit 2 INT_SM2: which state machine raised the interrupt |
-| 0x20 | CTRL4 | bits 7:4 output rate, bit 3 BDU, bits 2:0 Z/Y/X enable |
+| 0x20 | CTRL4 | bits 7:4 output rate, bit 3 BDU (block data update), bits 2:0 Z/Y/X enable |
 | 0x21 | CTRL1 | state machine 1: bit 3 = 0 sends it to INT1, bit 0 enables it |
 | 0x22 | CTRL2 | state machine 2, same bits |
 | 0x23 | CTRL3 | bit 6 IEA (INT1 active high), bit 5 IEL (1 = pulsed, 0 = latched), bit 3 INT1 enable |
@@ -89,7 +89,7 @@ nothing answers at 0x1d and the driver does not attach.
 
    | Register | Value | Meaning |
    |---|---|---|
-   | CTRL4 | 0x77 | 400 Hz, X, Y and Z on |
+   | CTRL4 | 0x7f | 400 Hz, BDU, X, Y and Z on |
    | CTRL5 | 0x00 | 800 Hz filter, ±2 g |
    | CTRL6 | 0x10 | auto-increment |
    | CTRL3 | 0x40 | INT1 active high, latched, not yet enabled |
@@ -129,8 +129,9 @@ interrupt.
 ### Reading
 
 - An axis: read its two bytes in one transfer (register 0x28 + 2 × axis,
-  auto-increment). mg = value × sensitivity in µg / 1000, rounded toward
-  zero.
+  auto-increment). With BDU set, the chip holds that axis's registers
+  between the two bytes, so both come from the same sample. mg = value ×
+  sensitivity in µg / 1000, rounded toward zero.
 - The temperature: read OUT_T. °C = 25 + OUT_T (signed).
 
 If a read fails, report that sensor as invalid, not as 0.
@@ -166,9 +167,18 @@ no pause: it fires every 100 ms while it lasts.
 - The interrupt itself does no I2C: the bus can't be used from interrupt
   context. It queues the work and returns. Several edges before the work
   runs need only one pass.
-- BDU is off, so an axis's two bytes can come from consecutive samples.
-  At rest the difference is a few steps; it matters only when the low
-  byte wraps between them (at most 256 steps, 15 mg).
+- BDU must be on. Without it an axis's two bytes can come from
+  consecutive samples; when the high byte differs between them the
+  reading is off by up to 256 steps (15 mg). At rest the high byte
+  changed between reads 8 to 23% of the time, depending on the noise.
+- Measurements, X axis at rest, 2026-12-17: with noise of 35 steps
+  (2.1 mg), 3000 reads each, 6 reads with BDU off stood more than 128
+  steps out from both neighbours and none with BDU on. Repeated with
+  noise of 57 steps (cause not checked), 7500 reads each in alternating
+  blocks: no outliers either way, as the effect is then inside the
+  noise. So the case for BDU rests on the data sheet; the measurements
+  agree but do not prove it. Reading only X with BDU on, X kept
+  updating: the hold ends when the high byte is read.
 
 ## Errors and recovery
 
@@ -220,7 +230,7 @@ back to its value above.
 |---|---|---|
 | 1 | Boot | attach line with INFO1 0x21; INT1 line |
 | 2 | Read WHO_AM_I, INFO1 | 0x3f, 0x21 |
-| 3 | Read CTRL4, CTRL5, CTRL6, CTRL3, CTRL1, CTRL2 | 0x77 0x00 0x10 0x48 0x01 0x01 |
+| 3 | Read CTRL4, CTRL5, CTRL6, CTRL3, CTRL1, CTRL2 | 0x7f 0x00 0x10 0x48 0x01 0x01 |
 | 4 | Read both state machine blocks | programs, TIM1, thresholds, masks and SETT as in Attach |
 | 5 | Read X, Y, Z through the framework | √(X² + Y² + Z²) between 900 and 1100 mg |
 | 6 | Per axis: framework reading, the registers, the framework again | register value × 0.06 lies between the two readings ±30 mg |
@@ -235,7 +245,8 @@ for a dozen reads and then moved 3 °C at once.
 
 Example: `tools/lis3dsh_conformance.sh` in the development notes
 repository (tests 1-9 and 11 on a Time Capsule, test 10 on an Extreme).
-Tests 1-9 and 11 passed on the Time Capsule on 2026-12-17, three runs.
+Tests 1-9 and 11 passed on the Time Capsule on 2026-12-17, three runs,
+both before and after BDU was turned on.
 Test 10 was not run that day (the Extreme was offline); earlier kernels
 with this driver did not attach on the Extreme.
 
@@ -249,6 +260,8 @@ with this driver did not attach on the Extreme.
 | INT1 on GPIO 14, rising edge; stock CTRL3 = 0x48 | ChipCommon GPIO registers and chip registers read under the stock firmware (HARDWARE.md) | measurement | yes |
 | Both programs fire as specified; hold-off and log rate | conformance tests 8 and 9 | measurement | yes |
 | OUT_T moves in steps of up to 3 °C | measured 2026-12-17 | measurement | yes |
+| BDU keeps an axis's two bytes from one sample | ST data sheet, CTRL_REG4 | vendor document | yes |
+| Torn reads seen with BDU off, none with it on (one run); the hold ends with the high byte | measured 2026-12-17 (Timing) | measurement | yes |
 
 Linux has a driver for the same family (`st_accel`) that was not used.
 
@@ -256,8 +269,6 @@ Linux has a driver for the same family (`st_accel`) that was not used.
 
 - Only ±2 g; other full scales would need the sensitivity table, which
   is there, and the thresholds rescaled.
-- BDU is off (see Timing). Setting it would also need the six axis bytes
-  read in one transfer, or the chip may hold back the axes not yet read.
 - The free-fall program checks only the positive directions, as AN3393
   publishes it.
 - OUT_T is not calibrated: it read about a degree below the temperature
