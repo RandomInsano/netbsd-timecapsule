@@ -177,13 +177,18 @@ drive-type bits, and the 400 ns figure (the implementation waits longer).
 ## Example implementation
 
 NetBSD: `sys/arch/arm/broadcom/iproc_pwm.c`, device `iprocpwm`, attached
-from the device tree (`files.iproc`); a `pwm(9)` provider in the style of
-`rk_pwm.c`.
+from the device tree (`files.iproc`), a `pwm(9)` provider. Written from
+this page: Linux's driver and the earlier version were not consulted
+while writing it.
 
-- `iproc_pwm_attach()`: attach; registers the controller with
+- `ipwm_attach()`: attach; registers the controller with
   `fdtbus_register_pwm_controller()`.
-- `iproc_pwm_get_tag()`: turns a consumer's cells into a channel and its
-  requested period and polarity.
-- `iproc_pwm_set_config()`, `iproc_pwm_enable()`, `iproc_pwm_get_config()`:
-  configuring, enabling, reporting.
-- Choices left free: the 1 µs wait, the smallest-prescale search.
+- `ipwm_get_tag()`: turns a consumer's cells into a channel and its
+  starting period and polarity.
+- `ipwm_set_config()`: configuring. The divider is computed directly,
+  as the smallest that brings the period within 16 bits:
+  ⌈counts at full rate / 0xffff⌉. Polarity and the old enable state go
+  back in a single CTRL write.
+- `ipwm_enable()`, `ipwm_get_config()`: enabling, reporting.
+- Choices left free: the 1 µs wait, and how the prescale is found (any
+  method that gives the smallest that fits).

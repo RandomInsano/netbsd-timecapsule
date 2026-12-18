@@ -31,11 +31,10 @@
  *
  * Specification: timecapsule/docs/features/pwm-controller.md
  *
- * Sources: register layout and update sequence as documented by Linux's
- * pwm-bcm-iproc.c (read as documentation only), confirmed
- * on a BCM53018 by register reads and a fan's speed: a new period, duty
- * or polarity takes effect only when the channel's enable bit goes from
- * 0 to 1.
+ * Written from that specification.  Its register facts come from Linux's
+ * pwm-bcm-iproc.c, read as documentation only, and were confirmed on a
+ * BCM53018.  A new period, duty, prescale or polarity takes effect only
+ * when the channel's enable bit goes from 0 to 1.
  */
 
 #include <sys/cdefs.h>
@@ -44,168 +43,206 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/device.h>
+#include <sys/mutex.h>
 #include <sys/systm.h>
 
 #include <dev/pwm/pwmvar.h>
 
 #include <dev/fdt/fdtvar.h>
 
-#define	IPROC_PWM_NCHAN		4
+#define	IPWM_NCHAN		4
 
-#define	IPROC_PWM_CTRL		0x00
-#define	 CTRL_EN(ch)		__BIT(ch)
-#define	 CTRL_POLARITY(ch)	__BIT(8 + (ch))	/* 1 = active high */
-#define	IPROC_PWM_PERIOD(ch)	(0x04 + 8 * (ch))
-#define	IPROC_PWM_DUTY(ch)	(0x08 + 8 * (ch))
-#define	 CNT_MAX		0xffff
-#define	 PERIOD_MIN		2
-#define	IPROC_PWM_PRESCALE	0x24
-#define	 PRESCALE(ch)		__BITS((3 - (ch)) * 6 + 5, (3 - (ch)) * 6)
-#define	 PRESCALE_MAX		63
+#define	IPWM_CTRL		0x00
+#define	 IPWM_CTRL_ENABLE(c)	__BIT(c)
+#define	 IPWM_CTRL_NORMAL(c)	__BIT(8 + (c))	/* clear = inverted */
+#define	IPWM_PERIOD(c)		(0x04 + 8 * (c))
+#define	IPWM_DUTY(c)		(0x08 + 8 * (c))
+#define	IPWM_PRESCALE		0x24
+#define	 IPWM_PRESCALE_FIELD(c)	(0x3fU << (6 * (3 - (c))))
+
+#define	IPWM_COUNT_MIN		2	/* shortest period, counts */
+#define	IPWM_COUNT_MAX		0xffff
+#define	IPWM_DIV_MAX		64	/* prescale field + 1 */
+#define	IPWM_EDGE_US		1	/* >= 400 ns between enable changes */
+
+#define	NS_PER_S		1000000000ULL
+
+struct ipwm_chan {
+	struct pwm_controller	ch_pwm;
+	struct pwm_config	ch_conf;	/* last set, or from the DT */
+	u_int			ch_num;
+};
+
+struct ipwm_softc {
+	device_t		sc_dev;
+	bus_space_tag_t		sc_bst;
+	bus_space_handle_t	sc_bsh;
+	kmutex_t		sc_lock;	/* CTRL and PRESCALE */
+	u_int			sc_rate;	/* clock, Hz */
+	struct ipwm_chan	sc_chan[IPWM_NCHAN];
+};
+
+static int	ipwm_match(device_t, cfdata_t, void *);
+static void	ipwm_attach(device_t, device_t, void *);
+
+CFATTACH_DECL_NEW(iproc_pwm, sizeof(struct ipwm_softc),
+    ipwm_match, ipwm_attach, NULL, NULL);
 
 static const struct device_compatible_entry compat_data[] = {
 	{ .compat = "brcm,iproc-pwm" },
 	DEVICE_COMPAT_EOL
 };
 
-struct iproc_pwm_softc {
-	device_t		sc_dev;
-	bus_space_tag_t		sc_bst;
-	bus_space_handle_t	sc_bsh;
-	kmutex_t		sc_lock;
-
-	struct pwm_controller	sc_pwm[IPROC_PWM_NCHAN];
-	struct pwm_config	sc_conf[IPROC_PWM_NCHAN];
-
-	u_int			sc_clkfreq;
-};
-
-#define	PWM_READ(sc, reg)		\
-	bus_space_read_4((sc)->sc_bst, (sc)->sc_bsh, (reg))
-#define	PWM_WRITE(sc, reg, val)		\
-	bus_space_write_4((sc)->sc_bst, (sc)->sc_bsh, (reg), (val))
-
-#define	PWM_CHAN(pwm)	((u_int)(uintptr_t)(pwm)->pwm_priv)
-
-static pwm_tag_t
-iproc_pwm_get_tag(device_t dev, const void *data, size_t len)
+static inline uint32_t
+ipwm_rd(struct ipwm_softc *sc, bus_size_t o)
 {
-	struct iproc_pwm_softc * const sc = device_private(dev);
-	const u_int *pwm = data;
-
-	if (len != 16)
-		return NULL;
-
-	const u_int index = be32toh(pwm[1]);
-	if (index >= IPROC_PWM_NCHAN)
-		return NULL;
-
-	const u_int period = be32toh(pwm[2]);
-	const u_int polarity = be32toh(pwm[3]);
-
-	sc->sc_conf[index].period = period;
-	sc->sc_conf[index].polarity =
-	    polarity ? PWM_ACTIVE_LOW : PWM_ACTIVE_HIGH;
-
-	return &sc->sc_pwm[index];
+	return bus_space_read_4(sc->sc_bst, sc->sc_bsh, o);
 }
 
-static struct fdtbus_pwm_controller_func iproc_pwm_funcs = {
-	.get_tag = iproc_pwm_get_tag
-};
-
-static int
-iproc_pwm_enable(pwm_tag_t pwm, bool enable)
+static inline void
+ipwm_wr(struct ipwm_softc *sc, bus_size_t o, uint32_t v)
 {
-	struct iproc_pwm_softc * const sc = device_private(pwm->pwm_dev);
-	const u_int ch = PWM_CHAN(pwm);
-	uint32_t ctrl, octrl;
+	bus_space_write_4(sc->sc_bst, sc->sc_bsh, o, v);
+}
 
-	mutex_enter(&sc->sc_lock);
-	octrl = ctrl = PWM_READ(sc, IPROC_PWM_CTRL);
-	if (enable)
-		ctrl |= CTRL_EN(ch);
-	else
-		ctrl &= ~CTRL_EN(ch);
+static struct ipwm_chan *
+ipwm_chan(pwm_tag_t pwm)
+{
+	return pwm->pwm_priv;
+}
 
-	if (ctrl != octrl) {
-		PWM_WRITE(sc, IPROC_PWM_CTRL, ctrl);
-		/* settings take effect on the enable edge; >= 400 ns apart */
-		delay(1);
-	}
-	mutex_exit(&sc->sc_lock);
+/* Clock counts in ns nanoseconds with the clock divided by div. */
+static uint64_t
+ipwm_counts(const struct ipwm_softc *sc, u_int ns, uint64_t div)
+{
+	return (uint64_t)ns * sc->sc_rate / (div * NS_PER_S);
+}
 
-	return 0;
+/*
+ * Write CTRL, then wait long enough for the next change of an enable bit
+ * to count as a separate edge.
+ */
+static void
+ipwm_ctrl_write(struct ipwm_softc *sc, uint32_t ctrl)
+{
+	KASSERT(mutex_owned(&sc->sc_lock));
+	ipwm_wr(sc, IPWM_CTRL, ctrl);
+	delay(IPWM_EDGE_US);
 }
 
 static int
-iproc_pwm_get_config(pwm_tag_t pwm, struct pwm_config *conf)
+ipwm_set_config(pwm_tag_t pwm, const struct pwm_config *conf)
 {
-	struct iproc_pwm_softc * const sc = device_private(pwm->pwm_dev);
+	struct ipwm_softc * const sc = device_private(pwm->pwm_dev);
+	struct ipwm_chan * const ch = ipwm_chan(pwm);
+	const u_int c = ch->ch_num;
+	uint64_t div, period, duty;
+	uint32_t ctrl, ps;
 
-	*conf = sc->sc_conf[PWM_CHAN(pwm)];
-
-	return 0;
-}
-
-static int
-iproc_pwm_set_config(pwm_tag_t pwm, const struct pwm_config *conf)
-{
-	struct iproc_pwm_softc * const sc = device_private(pwm->pwm_dev);
-	const u_int ch = PWM_CHAN(pwm);
-	uint64_t period = 0, duty = 0;
-	uint32_t ctrl, prescale;
-	u_int div;
-
-	if (sc->sc_clkfreq == 0 || conf->duty_cycle > conf->period)
+	if (sc->sc_rate == 0 || conf->duty_cycle > conf->period)
 		return EINVAL;
 
-	/* Smallest prescaler that fits the period in 16 bits */
-	for (div = 0; div <= PRESCALE_MAX; div++) {
-		const uint64_t rate = sc->sc_clkfreq / (div + 1);
-
-		period = ((uint64_t)conf->period * rate) / 1000000000;
-		duty = ((uint64_t)conf->duty_cycle * rate) / 1000000000;
-		if (period <= CNT_MAX)
-			break;
-	}
-	if (div > PRESCALE_MAX || period < PERIOD_MIN)
+	/*
+	 * The divider is the smallest that brings the period within 16
+	 * bits: ceil(counts at full rate / 0xffff).
+	 */
+	div = howmany(ipwm_counts(sc, conf->period, 1), IPWM_COUNT_MAX);
+	if (div == 0)
+		div = 1;
+	if (div > IPWM_DIV_MAX)
+		return EINVAL;
+	period = ipwm_counts(sc, conf->period, div);
+	duty = ipwm_counts(sc, conf->duty_cycle, div);
+	if (period < IPWM_COUNT_MIN || period > IPWM_COUNT_MAX)
 		return EINVAL;
 
 	mutex_enter(&sc->sc_lock);
+	ctrl = ipwm_rd(sc, IPWM_CTRL);
 
-	/* Preserve the enable flag; stop the channel while reprogramming */
-	ctrl = PWM_READ(sc, IPROC_PWM_CTRL);
-	const bool enabled = (ctrl & CTRL_EN(ch)) != 0;
-	ctrl &= ~CTRL_EN(ch);
-	PWM_WRITE(sc, IPROC_PWM_CTRL, ctrl);
-	delay(1);
+	/* Stop the channel: the new values load on the next enable edge. */
+	ipwm_ctrl_write(sc, ctrl & ~IPWM_CTRL_ENABLE(c));
 
-	prescale = PWM_READ(sc, IPROC_PWM_PRESCALE);
-	prescale &= ~PRESCALE(ch);
-	prescale |= __SHIFTIN(div, PRESCALE(ch));
-	PWM_WRITE(sc, IPROC_PWM_PRESCALE, prescale);
-	PWM_WRITE(sc, IPROC_PWM_PERIOD(ch), (uint32_t)period);
-	PWM_WRITE(sc, IPROC_PWM_DUTY(ch), (uint32_t)duty);
+	ps = ipwm_rd(sc, IPWM_PRESCALE) & ~IPWM_PRESCALE_FIELD(c);
+	ps |= __SHIFTIN((uint32_t)(div - 1), IPWM_PRESCALE_FIELD(c));
+	ipwm_wr(sc, IPWM_PRESCALE, ps);
+	ipwm_wr(sc, IPWM_PERIOD(c), (uint32_t)period);
+	ipwm_wr(sc, IPWM_DUTY(c), (uint32_t)duty);
 
+	/* Polarity and the old enable state go back in one write. */
+	ctrl &= ~IPWM_CTRL_NORMAL(c);
 	if (conf->polarity == PWM_ACTIVE_HIGH)
-		ctrl |= CTRL_POLARITY(ch);
-	else
-		ctrl &= ~CTRL_POLARITY(ch);
-	if (enabled)
-		ctrl |= CTRL_EN(ch);
-	PWM_WRITE(sc, IPROC_PWM_CTRL, ctrl);
-	delay(1);
+		ctrl |= IPWM_CTRL_NORMAL(c);
+	ipwm_ctrl_write(sc, ctrl);
 
-	sc->sc_conf[ch] = *conf;
-
+	ch->ch_conf = *conf;
 	mutex_exit(&sc->sc_lock);
 
 	return 0;
 }
 
 static int
-iproc_pwm_match(device_t parent, cfdata_t cf, void *aux)
+ipwm_get_config(pwm_tag_t pwm, struct pwm_config *conf)
+{
+	struct ipwm_softc * const sc = device_private(pwm->pwm_dev);
+
+	mutex_enter(&sc->sc_lock);
+	*conf = ipwm_chan(pwm)->ch_conf;
+	mutex_exit(&sc->sc_lock);
+
+	return 0;
+}
+
+static int
+ipwm_enable(pwm_tag_t pwm, bool on)
+{
+	struct ipwm_softc * const sc = device_private(pwm->pwm_dev);
+	const uint32_t bit = IPWM_CTRL_ENABLE(ipwm_chan(pwm)->ch_num);
+	uint32_t ctrl;
+
+	mutex_enter(&sc->sc_lock);
+	ctrl = ipwm_rd(sc, IPWM_CTRL);
+	if (((ctrl & bit) != 0) != on)
+		ipwm_ctrl_write(sc, on ? (ctrl | bit) : (ctrl & ~bit));
+	mutex_exit(&sc->sc_lock);
+
+	return 0;
+}
+
+/*
+ * A consumer's specifier: channel, period in nanoseconds, flags (bit 0:
+ * inverted).  The period and polarity are kept as the channel's starting
+ * configuration; the duty stays 0 until the consumer sets one.
+ */
+static pwm_tag_t
+ipwm_get_tag(device_t dev, const void *data, size_t len)
+{
+	struct ipwm_softc * const sc = device_private(dev);
+	const uint32_t *cells = data;
+	struct ipwm_chan *ch;
+	u_int c;
+
+	if (len != 4 * sizeof(uint32_t))	/* phandle + 3 cells */
+		return NULL;
+	c = be32toh(cells[1]);
+	if (c >= IPWM_NCHAN)
+		return NULL;
+
+	ch = &sc->sc_chan[c];
+	mutex_enter(&sc->sc_lock);
+	ch->ch_conf.period = be32toh(cells[2]);
+	ch->ch_conf.polarity = (be32toh(cells[3]) & 1) != 0 ?
+	    PWM_ACTIVE_LOW : PWM_ACTIVE_HIGH;
+	mutex_exit(&sc->sc_lock);
+
+	return &ch->ch_pwm;
+}
+
+static const struct fdtbus_pwm_controller_func ipwm_funcs = {
+	.get_tag = ipwm_get_tag,
+};
+
+static int
+ipwm_match(device_t parent, cfdata_t cf, void *aux)
 {
 	struct fdt_attach_args * const faa = aux;
 
@@ -213,52 +250,49 @@ iproc_pwm_match(device_t parent, cfdata_t cf, void *aux)
 }
 
 static void
-iproc_pwm_attach(device_t parent, device_t self, void *aux)
+ipwm_attach(device_t parent, device_t self, void *aux)
 {
-	struct iproc_pwm_softc * const sc = device_private(self);
+	struct ipwm_softc * const sc = device_private(self);
 	struct fdt_attach_args * const faa = aux;
 	const int phandle = faa->faa_phandle;
 	struct clk *clk;
 	bus_addr_t addr;
 	bus_size_t size;
-	u_int ch;
-	int error;
+	u_int c;
+
+	sc->sc_dev = self;
+	sc->sc_bst = faa->faa_bst;
 
 	if (fdtbus_get_reg(phandle, 0, &addr, &size) != 0) {
 		aprint_error(": couldn't get registers\n");
 		return;
 	}
-
-	clk = fdtbus_clock_get_index(phandle, 0);
-	if (clk == NULL || clk_enable(clk) != 0) {
+	if ((clk = fdtbus_clock_get_index(phandle, 0)) == NULL ||
+	    clk_enable(clk) != 0) {
 		aprint_error(": couldn't enable clock\n");
 		return;
 	}
-
-	sc->sc_dev = self;
-	sc->sc_clkfreq = clk_get_rate(clk);
-	sc->sc_bst = faa->faa_bst;
-	error = bus_space_map(sc->sc_bst, addr, size, 0, &sc->sc_bsh);
-	if (error) {
-		aprint_error(": couldn't map %#" PRIxBUSADDR ": %d\n",
-		    addr, error);
+	if (bus_space_map(sc->sc_bst, addr, size, 0, &sc->sc_bsh) != 0) {
+		aprint_error(": couldn't map registers\n");
 		return;
 	}
+	sc->sc_rate = clk_get_rate(clk);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_NONE);
 
 	aprint_naive("\n");
-	aprint_normal(": PWM (%u Hz clock)\n", sc->sc_clkfreq);
+	aprint_normal(": PWM (%u Hz clock)\n", sc->sc_rate);
 
-	for (ch = 0; ch < IPROC_PWM_NCHAN; ch++) {
-		sc->sc_pwm[ch].pwm_enable = iproc_pwm_enable;
-		sc->sc_pwm[ch].pwm_get_config = iproc_pwm_get_config;
-		sc->sc_pwm[ch].pwm_set_config = iproc_pwm_set_config;
-		sc->sc_pwm[ch].pwm_dev = self;
-		sc->sc_pwm[ch].pwm_priv = (void *)(uintptr_t)ch;
+	/* No register is touched: the boot loader's settings stay. */
+	for (c = 0; c < IPWM_NCHAN; c++) {
+		struct ipwm_chan * const ch = &sc->sc_chan[c];
+
+		ch->ch_num = c;
+		ch->ch_pwm.pwm_dev = self;
+		ch->ch_pwm.pwm_priv = ch;
+		ch->ch_pwm.pwm_enable = ipwm_enable;
+		ch->ch_pwm.pwm_get_config = ipwm_get_config;
+		ch->ch_pwm.pwm_set_config = ipwm_set_config;
 	}
 
-	fdtbus_register_pwm_controller(self, phandle, &iproc_pwm_funcs);
+	fdtbus_register_pwm_controller(self, phandle, &ipwm_funcs);
 }
-
-CFATTACH_DECL_NEW(iproc_pwm, sizeof(struct iproc_pwm_softc),
-	iproc_pwm_match, iproc_pwm_attach, NULL, NULL);
