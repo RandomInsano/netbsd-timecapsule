@@ -7,3 +7,8 @@
 device	iproci2c: i2cbus, i2cexec
 attach	iproci2c at fdt
 file	arch/arm/broadcom/iproc_i2c.c		iproci2c
+
+# iProc PWM controller
+device	iprocpwm: pwm
+attach	iprocpwm at fdt with iproc_pwm
+file	arch/arm/broadcom/iproc_pwm.c		iproc_pwm

@@ -288,6 +288,7 @@ tegrapinmux* 	at fdt?			# NVIDIA Tegra MPIO
 # PWM controller
 expwm* 		at fdt? pass 4		# PWM
 imxpwm* 	at fdt?			# i.MX PWM
+iprocpwm*	at fdt? pass 3		# Broadcom iProc PWM
 rkpwm*		at fdt? pass 3		# Rockchip PWM
 sunxipwm* 	at fdt? pass 3		# Allwinner PWM
 
