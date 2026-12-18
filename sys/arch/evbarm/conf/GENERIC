@@ -391,6 +391,7 @@ axpreg* 	at axppmic?
 dsrtc*		at iic?			# Dallas Semiconductor RTCs
 em3027rtc* 	at iic?
 emctemp*	at iic?			# SMSC/Microchip EMC1412/1413/1414
+lis3dsh*	at iic?			# ST LIS3DSH accelerometer
 lmtemp*		at iic?			# National Semiconductor LM7x
 max77620pmic* 	at iic?
 pcaiicmux*	at iic?			# PCA954x / PCA984x I2C switch / mux

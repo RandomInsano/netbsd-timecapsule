@@ -479,3 +479,8 @@ file	dev/i2c/adt7462.c			adt7462sm
 device	emctemp: sysmon_envsys
 attach	emctemp at iic
 file	dev/i2c/emctemp.c			emctemp
+
+# ST LIS3DSH accelerometer
+device	lis3dsh: sysmon_envsys
+attach	lis3dsh at iic
+file	dev/i2c/lis3dsh.c			lis3dsh

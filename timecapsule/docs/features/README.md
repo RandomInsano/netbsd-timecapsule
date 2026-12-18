@@ -7,5 +7,6 @@ Capsule (J28), AE = AirPort Extreme (J28E).
 |---|---|---|---|---|
 | I2C controller | 3. Board drivers | working | TC, AE | [i2c-controller.md](i2c-controller.md) |
 | Temperature sensor (EMC1414) | 3. Board drivers | working | TC, AE | [temperature-sensor.md](temperature-sensor.md) |
+| Accelerometer (LIS3DSH) | 3. Board drivers | working | TC | [accelerometer.md](accelerometer.md) |
 
 Every feature in the plan's breakdown is added here as its series starts.
